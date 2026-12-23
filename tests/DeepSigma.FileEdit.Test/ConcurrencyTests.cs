@@ -2,26 +2,21 @@ using DeepSigma.FileEdit.Internal;
 
 namespace DeepSigma.FileEdit.Test;
 
-public sealed class ConcurrencyTests : IDisposable
+public sealed class ConcurrencyTests : FileEditTestBase
 {
-    private readonly TempDirectory _dir = new();
-    private static CancellationToken Ct => TempDirectory.Ct;
-
-    public void Dispose() => _dir.Dispose();
-
     [Fact]
     public async Task ParallelOverwritesOfOneFile_AllSucceed_AndTheFileIsOneCompleteVersion()
     {
-        _dir.WriteText("f.txt", "start\n");
+        Dir.WriteText("f.txt", "start\n");
         string[] versions = [.. Enumerable.Range(0, 40).Select(i => string.Concat(Enumerable.Repeat($"writer {i}\n", 200)))];
 
         var results = await Task.WhenAll(versions.Select(v =>
-            Task.Run(() => _dir.Editor.OverwriteAsync("f.txt", v, ct: Ct), Ct)));
+            Task.Run(() => Editor.OverwriteAsync("f.txt", v, ct: Ct), Ct)));
 
         Assert.All(results, r => Assert.Equal(EditStatus.Success, r.Status));
-        Assert.Contains(_dir.ReadText("f.txt"), versions);
-        Assert.False(PathLocks.IsTracked(_dir.Path("f.txt")));
-        _dir.AssertNoTempFiles();
+        Assert.Contains(Dir.ReadText("f.txt"), versions);
+        Assert.False(PathLocks.IsTracked(Dir.Path("f.txt")));
+        Dir.AssertNoTempFiles();
     }
 
     [Fact]
@@ -29,18 +24,18 @@ public sealed class ConcurrencyTests : IDisposable
     {
         string a = string.Concat(Enumerable.Repeat("aaaaaaaa\n", 5000));
         string b = string.Concat(Enumerable.Repeat("bbbbbbbb\n", 5000));
-        _dir.WriteText("f.txt", a);
+        Dir.WriteText("f.txt", a);
 
         var writer = Task.Run(async () =>
         {
             for (int i = 0; i < 30; i++)
-                Assert.True((await _dir.Editor.OverwriteAsync("f.txt", i % 2 == 0 ? b : a, ct: Ct)).Succeeded);
+                Assert.True((await Editor.OverwriteAsync("f.txt", i % 2 == 0 ? b : a, ct: Ct)).Succeeded);
         }, Ct);
         var reader = Task.Run(async () =>
         {
             while (!writer.IsCompleted)
             {
-                var read = await _dir.Editor.ReadAsync("f.txt", ct: Ct);
+                var read = await Editor.ReadAsync("f.txt", ct: Ct);
                 Assert.Equal(EditStatus.Success, read.Status);
                 Assert.True(read.Content == a || read.Content == b, "Read a partially written file.");
             }
@@ -54,19 +49,19 @@ public sealed class ConcurrencyTests : IDisposable
     {
         string[] names = [.. Enumerable.Range(0, 30).Select(i => $"dir{i % 3}/f{i}.txt")];
 
-        var created = await Task.WhenAll(names.Select(n => Task.Run(() => _dir.Editor.CreateAsync(n, "v1\n", ct: Ct), Ct)));
-        var overwritten = await Task.WhenAll(names.Select(n => Task.Run(() => _dir.Editor.OverwriteAsync(n, $"v2 {n}\n", ct: Ct), Ct)));
+        var created = await Task.WhenAll(names.Select(n => Task.Run(() => Editor.CreateAsync(n, "v1\n", ct: Ct), Ct)));
+        var overwritten = await Task.WhenAll(names.Select(n => Task.Run(() => Editor.OverwriteAsync(n, $"v2 {n}\n", ct: Ct), Ct)));
 
         Assert.All(created.Concat(overwritten), r => Assert.Equal(EditStatus.Success, r.Status));
-        Assert.All(names, n => Assert.Equal($"v2 {n}\n", _dir.ReadText(n)));
-        Assert.All(names, n => Assert.False(PathLocks.IsTracked(_dir.Path(n))));
-        _dir.AssertNoTempFiles();
+        Assert.All(names, n => Assert.Equal($"v2 {n}\n", Dir.ReadText(n)));
+        Assert.All(names, n => Assert.False(PathLocks.IsTracked(Dir.Path(n))));
+        Dir.AssertNoTempFiles();
     }
 
     [Fact]
     public async Task Lock_SerializesTheSamePath()
     {
-        string path = _dir.Path("same");
+        string path = Dir.Path("same");
         var first = await PathLocks.AcquireAsync(path, Ct);
 
         var second = PathLocks.AcquireAsync(path, Ct).AsTask();
@@ -81,9 +76,9 @@ public sealed class ConcurrencyTests : IDisposable
     [Fact]
     public async Task Lock_DoesNotBlockOtherPaths()
     {
-        using var held = await PathLocks.AcquireAsync(_dir.Path("one"), Ct);
+        using var held = await PathLocks.AcquireAsync(Dir.Path("one"), Ct);
 
-        var other = PathLocks.AcquireAsync(_dir.Path("two"), Ct).AsTask();
+        var other = PathLocks.AcquireAsync(Dir.Path("two"), Ct).AsTask();
 
         (await other.WaitAsync(TimeSpan.FromSeconds(5), Ct)).Dispose();
     }
@@ -92,9 +87,9 @@ public sealed class ConcurrencyTests : IDisposable
     public async Task Lock_TreatsCaseVariantsAsOnePath_WhereTheFileSystemDoes()
     {
         Assert.SkipUnless(OperatingSystem.IsWindows() || OperatingSystem.IsMacOS(), "Linux paths are case-sensitive.");
-        var held = await PathLocks.AcquireAsync(_dir.Path("File.txt"), Ct);
+        var held = await PathLocks.AcquireAsync(Dir.Path("File.txt"), Ct);
 
-        var variant = PathLocks.AcquireAsync(_dir.Path("FILE.TXT"), Ct).AsTask();
+        var variant = PathLocks.AcquireAsync(Dir.Path("FILE.TXT"), Ct).AsTask();
         await Task.Delay(50, Ct);
 
         Assert.False(variant.IsCompleted);
@@ -105,7 +100,7 @@ public sealed class ConcurrencyTests : IDisposable
     [Fact]
     public async Task Lock_CancelledWaiter_LeavesNoEntryBehind()
     {
-        string path = _dir.Path("cancel");
+        string path = Dir.Path("cancel");
         var held = await PathLocks.AcquireAsync(path, Ct);
         using var cts = new CancellationTokenSource();
 
@@ -121,7 +116,7 @@ public sealed class ConcurrencyTests : IDisposable
     [Fact]
     public async Task Locks_DoNotAccumulate_AfterManyDistinctPaths()
     {
-        string[] paths = [.. Enumerable.Range(0, 500).Select(i => _dir.Path($"p{i}"))];
+        string[] paths = [.. Enumerable.Range(0, 500).Select(i => Dir.Path($"p{i}"))];
 
         await Task.WhenAll(paths.Select(async p =>
         {

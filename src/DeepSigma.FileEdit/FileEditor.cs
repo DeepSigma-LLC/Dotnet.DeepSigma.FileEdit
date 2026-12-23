@@ -1,5 +1,3 @@
-using System.Diagnostics.CodeAnalysis;
-using System.Text;
 using DeepSigma.FileEdit.Internal;
 
 namespace DeepSigma.FileEdit;
@@ -10,10 +8,12 @@ namespace DeepSigma.FileEdit;
 /// half-written. Operations on the same file are serialized within the process; different files proceed in parallel.
 /// Expected failures are returned as an <see cref="EditResult"/> status, and on any failure the file is unchanged.
 /// </summary>
-public sealed partial class FileEditor
+public sealed class FileEditor
 {
     /// <summary>The default for <see cref="MaxFileBytes"/>: 10 MiB.</summary>
     public const long DefaultMaxFileBytes = 10 * 1024 * 1024;
+
+    private readonly EditPipeline _pipeline;
 
     /// <summary>Creates an editor for files under <paramref name="root"/>.</summary>
     /// <param name="root">The directory that every path is resolved against and must stay inside. It must exist.</param>
@@ -27,14 +27,14 @@ public sealed partial class FileEditor
         Root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
         if (!Directory.Exists(Root))
             throw new DirectoryNotFoundException($"The root directory '{Root}' does not exist.");
-        MaxFileBytes = maxFileBytes;
+        _pipeline = new EditPipeline(maxFileBytes);
     }
 
     /// <summary>The absolute root directory.</summary>
     public string Root { get; }
 
     /// <summary>The largest file, in bytes, that may be read or produced by an edit.</summary>
-    public long MaxFileBytes { get; }
+    public long MaxFileBytes => _pipeline.MaxFileBytes;
 
     /// <summary>
     /// Reads a file, or a range of its lines, exactly as the editor sees it: decoded the same way and numbered the
@@ -48,24 +48,10 @@ public sealed partial class FileEditor
     /// On success, <see cref="EditResult.Content"/> holds the lines with their original line endings and
     /// <see cref="EditResult.TotalLines"/> the length of the whole file.
     /// </returns>
-    public async Task<EditResult> ReadAsync(string path, int? startLine = null, int? endLine = null, CancellationToken ct = default)
-    {
-        if (!RootedPath.TryResolve(Root, path, out var target, out var pathError))
-            return Invalid(pathError, path);
-        if (startLine < 1)
-            return FileStore.Fail(EditStatus.InvalidEdit, $"startLine must be 1 or more, not {startLine}.", target);
-        if (endLine < (startLine ?? 1))
-            return FileStore.Fail(EditStatus.InvalidEdit, $"endLine ({endLine}) is before startLine ({startLine ?? 1}).", target);
-
-        using (await PathLocks.AcquireAsync(target.FullPath, ct).ConfigureAwait(false))
-        {
-            return (await FileStore.LoadAsync(target, MaxFileBytes, ct).ConfigureAwait(false)) switch
-            {
-                EditResult failure => failure,
-                LoadedFile file => Slice(target, file, startLine, endLine),
-            };
-        }
-    }
+    public Task<EditResult> ReadAsync(string path, int? startLine = null, int? endLine = null, CancellationToken ct = default) =>
+        RootedPath.TryResolve(Root, path, out var target, out var pathError)
+            ? RangeReader.ReadAsync(target, startLine, endLine, MaxFileBytes, ct)
+            : Task.FromResult(EditResult.InvalidPath(pathError, path));
 
     /// <summary>Creates a new file, encoded as UTF-8 without a BOM, with <paramref name="content"/> exactly as given.</summary>
     /// <param name="path">The file to create, relative to <see cref="Root"/> or absolute inside it. Missing parent directories are created.</param>
@@ -76,9 +62,8 @@ public sealed partial class FileEditor
     public Task<EditResult> CreateAsync(string path, string content, EditOptions? options = null, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(content);
-        return EditAsync(path, options, create: true, ct, (target, _) =>
-            InvalidText(content, target) is { } invalid ? invalid
-            : new EditPlan([new TextSpan(0, 0, content)], $"Created '{target.RelativePath}'."));
+        return EditOneAsync(path, ChangeKind.Create, options, ct, (target, _) =>
+            new EditPlan([new TextSpan(0, 0, content)], $"Created '{target.RelativePath}'."));
     }
 
     /// <summary>
@@ -94,10 +79,8 @@ public sealed partial class FileEditor
     public Task<EditResult> OverwriteAsync(string path, string content, EditOptions? options = null, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(content);
-        return EditAsync(path, options, create: false, ct, (target, document) =>
-            InvalidText(content, target) is { } invalid ? invalid
-            : new EditPlan(
-                [new TextSpan(0, document.Text.Length, TextDocument.NormalizeNewlines(content, document.DominantNewline))],
+        return EditOneAsync(path, ChangeKind.Modify, options, ct, (target, document) =>
+            new EditPlan([new TextSpan(0, document.Text.Length, content.NormalizeNewlines(document.DominantNewline))],
                 $"Overwrote '{target.RelativePath}'."));
     }
 
@@ -121,9 +104,10 @@ public sealed partial class FileEditor
     {
         ArgumentNullException.ThrowIfNull(oldText);
         ArgumentNullException.ThrowIfNull(newText);
-        return EditAsync(path, options, create: false, ct, (target, document) =>
-            oldText.Length == 0 ? FileStore.Fail(EditStatus.InvalidEdit, "The text to replace is empty.", target)
-            : InvalidText(newText, target) ?? ReplacePlanner.Plan(target, document, oldText, newText, replaceAll));
+        return EditOneAsync(path, ChangeKind.Modify, options, ct, (target, document) =>
+            oldText.Length == 0
+                ? EditResult.Invalid("The text to replace is empty.", target)
+                : ReplacePlanner.Plan(target, document, oldText, newText, replaceAll));
     }
 
     /// <summary>
@@ -142,230 +126,52 @@ public sealed partial class FileEditor
     public Task<EditResult> EditLinesAsync(string path, IReadOnlyList<LineEdit> edits, EditOptions? options = null, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(edits);
-        return EditAsync(path, options, create: false, ct, (target, document) => LinePlanner.Plan(target, document, edits));
+        return EditOneAsync(path, ChangeKind.Modify, options, ct, (target, document) => LinePlanner.Plan(target, document, edits));
     }
 
     /// <summary>
-    /// The shared single-file edit pipeline. Under the path's lock: prepare the change (load, check the expected hash,
-    /// plan, apply the spans with the one shared function, encode), then return it as a dry run or write it. With
-    /// BeforeWrite, the lock is released while it runs, then retaken and the file's hash rechecked before writing.
+    /// Applies a unified diff (as produced by <c>diff -u</c>, <c>git diff</c>, or this library's own diffs) that may
+    /// create, modify and delete several files. Every file is checked before any is written: if one fails, nothing is
+    /// written. Writes are not atomic across files; if writing one fails, the files before it stay written and the
+    /// rest are not attempted, and <see cref="EditResult.Files"/> reports each file.
+    /// <para>
+    /// Each hunk's context and removed lines must match exactly (line endings aside). A hunk applies at its stated
+    /// line, or, if the file has shifted, at another line only when those lines match at exactly one place. Each
+    /// file keeps its encoding, BOM, line endings and Unix mode; new files are UTF-8 without a BOM. A file is deleted
+    /// only if the patch's removed lines are its whole content. Renames, copies and binary patches are rejected.
+    /// </para>
     /// </summary>
-    private async Task<EditResult> EditAsync(string path, EditOptions? options, bool create, CancellationToken ct,
-        Func<RootedPath, TextDocument, PlanOutcome> plan)
+    /// <param name="patch">The unified diff. Paths are relative to <see cref="Root"/>; git's a/ and b/ prefixes are removed.</param>
+    /// <param name="options">
+    /// Dry run and BeforeWrite apply to the whole patch: BeforeWrite is called once, with the combined diff and a
+    /// preview per file, and after it every file is rechecked. ExpectedHash is not supported (a patch can touch
+    /// several files; its context lines guard against stale content instead).
+    /// </param>
+    /// <param name="ct">Cancels the operation while files are being checked; once writing starts, it finishes.</param>
+    /// <returns>
+    /// The overall outcome, with one result per file in <see cref="EditResult.Files"/> (in patch order) and, when
+    /// needed, the combined diff. A malformed patch is <see cref="EditStatus.InvalidEdit"/> with the line number.
+    /// When validation fails, the overall status is the first failing file's status and the valid files are
+    /// <see cref="EditStatus.Skipped"/>.
+    /// </returns>
+    public Task<EditResult> ApplyPatchAsync(string patch, EditOptions? options = null, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(patch);
+        return PatchApplier.ApplyAsync(_pipeline, Root, patch, options ?? EditOptions.None, ct);
+    }
+
+    /// <summary>Runs a single-file edit through the shared pipeline: a batch of one.</summary>
+    private async Task<EditResult> EditOneAsync(string path, ChangeKind kind, EditOptions? options, CancellationToken ct,
+        Func<RootedPath, TextDocument, Outcome<EditPlan>> plan)
     {
         options ??= EditOptions.None;
         if (!RootedPath.TryResolve(Root, path, out var target, out var pathError))
-            return Invalid(pathError, path);
-        if (create && options.ExpectedHash is not null)
-            return FileStore.Fail(EditStatus.InvalidEdit, "ExpectedHash cannot be used when creating a file.", target);
+            return EditResult.InvalidPath(pathError, path);
+        if (kind == ChangeKind.Create && options.ExpectedHash is not null)
+            return EditResult.Invalid("ExpectedHash cannot be used when creating a file.", target);
 
-        bool needDiff = options.DryRun || options.BeforeWrite is not null;
-        PrepareOutcome prepared;
-        using (await PathLocks.AcquireAsync(target.FullPath, ct).ConfigureAwait(false))
-        {
-            prepared = await PrepareAsync(target, create ? ChangeKind.Create : ChangeKind.Modify, plan, needDiff, options.ExpectedHash, ct)
-                .ConfigureAwait(false);
-            if (prepared is PendingWrite ready)
-            {
-                if (options.DryRun)
-                    return AsDryRun(ready.Preview);
-                if (options.BeforeWrite is null)
-                    return await WriteAsync(ready).ConfigureAwait(false);
-            }
-        }
-
-        return prepared switch
-        {
-            EditResult done => done,
-            PendingWrite pending => await ConfirmAndWriteAsync(pending, options.BeforeWrite!, ct).ConfigureAwait(false),
-        };
+        var batch = await _pipeline.RunAsync([new EditRequest(target, kind, plan, options.ExpectedHash)], options, previews => previews[0], ct)
+            .ConfigureAwait(false);
+        return batch.Files[0];
     }
-
-    private async Task<EditResult> ConfirmAndWriteAsync(PendingWrite pending, Func<EditResult, CancellationToken, Task<bool>> beforeWrite, CancellationToken ct)
-    {
-        if (!await beforeWrite(pending.Preview, ct).ConfigureAwait(false))
-            return AsRejected(pending.Preview);
-
-        using (await PathLocks.AcquireAsync(pending.Target.FullPath, ct).ConfigureAwait(false))
-            return await RecheckAsync(pending, ct).ConfigureAwait(false) ?? await WriteAsync(pending).ConfigureAwait(false);
-    }
-
-    /// <summary>
-    /// Prepares one file's change without writing it. The caller holds the path's lock. Returns the pending write, or
-    /// a result: a failure, or a success when the change would leave the file exactly as it is.
-    /// </summary>
-    private async Task<PrepareOutcome> PrepareAsync(RootedPath target, ChangeKind kind, Func<RootedPath, TextDocument, PlanOutcome> plan,
-        bool needDiff, string? expectedHash, CancellationToken ct)
-    {
-        LoadedFile? file = null;
-        TextDocument document;
-        if (kind == ChangeKind.Create)
-        {
-            if (File.Exists(target.FullPath) || Directory.Exists(target.FullPath))
-                return AlreadyExists(target);
-            document = TextDocument.ForNewFile("");
-        }
-        else
-        {
-            var loaded = await FileStore.LoadAsync(target, MaxFileBytes, ct).ConfigureAwait(false);
-            if (loaded is not LoadedFile loadedFile)
-                return (EditResult)loaded.Value!;
-            file = loadedFile;
-            document = file.Document;
-            if (expectedHash is not null && !string.Equals(expectedHash, file.Hash, StringComparison.OrdinalIgnoreCase))
-                return Stale(target, file.Hash, "since the expected hash was taken");
-        }
-
-        var planned = plan(target, document);
-        if (planned is not EditPlan edit)
-            return (EditResult)planned.Value!;
-
-        if (!Spans.TryApply(document.Text, edit.Spans, out string newText, out var sorted, out var spanError))
-            return FileStore.Fail(EditStatus.InvalidEdit, spanError, target);
-
-        byte[] bytes = [];
-        string? newHash = null;
-        if (kind != ChangeKind.Delete)
-        {
-            if (!TryEncode(document, newText, target, out bytes, out var encodeFailure))
-                return encodeFailure;
-            newHash = FileStore.Hash(bytes);
-            if (file is not null && newHash == file.Hash)
-                return new EditResult(EditStatus.Success, $"No changes; '{target.RelativePath}' was left untouched.", file.Hash, needDiff ? "" : null)
-                    { Path = target.RelativePath };
-        }
-
-        string? diff = needDiff
-            ? UnifiedDiff.Build(target.RelativePath, document.Text, sorted, oldExists: kind != ChangeKind.Create, newExists: kind != ChangeKind.Delete)
-            : null;
-        return new PendingWrite(target, kind, file, bytes, newHash,
-            new EditResult(EditStatus.Success, edit.Message, file?.Hash, diff) { Path = target.RelativePath });
-    }
-
-    /// <summary>
-    /// After BeforeWrite ran without the lock: checks, under the lock again, that the file is as it was when the change
-    /// was prepared. Returns the failure, or null if the write may go ahead.
-    /// </summary>
-    private static async Task<EditResult?> RecheckAsync(PendingWrite pending, CancellationToken ct)
-    {
-        var target = pending.Target;
-        string? current;
-        try
-        {
-            current = await FileStore.HashIfExistsAsync(target, ct).ConfigureAwait(false);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            return FileStore.Fail(EditStatus.IoError, $"Could not recheck '{target.RelativePath}': {ex.Message}", target);
-        }
-
-        if (pending.File is null)
-            return current is null ? null : AlreadyExists(target);
-        if (current is null)
-            return FileStore.Fail(EditStatus.NotFound, $"'{target.RelativePath}' was deleted while BeforeWrite was running.", target);
-        return current == pending.File.Hash ? null : Stale(target, current, "while BeforeWrite was running");
-    }
-
-    /// <summary>
-    /// The one write path: temp file then replace, or delete. The caller holds the path's lock. Not cancellable: once
-    /// a write starts it finishes, so a multi-file patch is never cut off between files without a report.
-    /// </summary>
-    private static async Task<EditResult> WriteAsync(PendingWrite pending)
-    {
-        var target = pending.Target;
-        bool create = pending.Kind == ChangeKind.Create;
-        try
-        {
-            if (pending.Kind == ChangeKind.Delete)
-                FileStore.Delete(target);
-            else
-                await FileStore.WriteAsync(target, pending.Bytes, pending.File?.UnixMode, createNew: create, CancellationToken.None).ConfigureAwait(false);
-        }
-        catch (IOException) when (create && File.Exists(target.FullPath))
-        {
-            return AlreadyExists(target); // created by another process after the check
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            string verb = pending.Kind == ChangeKind.Delete ? "delete" : "write";
-            return FileStore.Fail(EditStatus.IoError, $"Could not {verb} '{target.RelativePath}': {ex.Message}", target);
-        }
-        return pending.Preview with { Hash = pending.NewHash };
-    }
-
-    private static EditResult AsDryRun(EditResult preview) =>
-        preview with { Message = $"Dry run, nothing written. {preview.Message}" };
-
-    private static EditResult AsRejected(EditResult preview) =>
-        preview with { Status = EditStatus.Rejected, Message = "BeforeWrite rejected the change; nothing was written." };
-
-    private bool TryEncode(TextDocument document, string text, RootedPath target, out byte[] bytes, [NotNullWhen(false)] out EditResult? failure)
-    {
-        try
-        {
-            bytes = document.Encode(text);
-        }
-        catch (EncoderFallbackException)
-        {
-            bytes = [];
-            failure = FileStore.Fail(EditStatus.InvalidEdit, "The new text contains invalid Unicode (an unpaired surrogate).", target);
-            return false;
-        }
-
-        failure = bytes.LongLength > MaxFileBytes ? FileStore.TooLarge(target, bytes.LongLength, MaxFileBytes) : null;
-        return failure is null;
-    }
-
-    private static EditResult Slice(RootedPath target, LoadedFile file, int? startLine, int? endLine)
-    {
-        var document = file.Document;
-        int total = document.LineCount;
-
-        if (startLine is null && endLine is null)
-            return Read(document.Text, $"Read {Lines(total)}.");
-
-        int start = startLine ?? 1;
-        if (start > Math.Max(total, 1))
-            return FileStore.Fail(EditStatus.InvalidEdit, $"startLine {start} is past the end of '{target.RelativePath}', which has {Lines(total)}.", target);
-        if (total == 0)
-            return Read("", "Read 0 lines; the file is empty.");
-
-        int end = Math.Min(endLine ?? total, total);
-        string content = document.Text[document.LineStart(start)..document.LineEnd(end)];
-        return Read(content, $"Read lines {start}-{end} of {total}.");
-
-        EditResult Read(string content, string message) =>
-            new(EditStatus.Success, message, file.Hash) { Path = target.RelativePath, Content = content, TotalLines = total };
-    }
-
-    /// <summary>Rejects text this library would refuse to read back: NUL characters mark a file as binary.</summary>
-    private static EditResult? InvalidText(string text, RootedPath target) =>
-        text.Contains('\0')
-            ? FileStore.Fail(EditStatus.InvalidEdit, "The new text contains NUL characters; this library only writes text files.", target)
-            : null;
-
-    private static EditResult Stale(RootedPath target, string currentHash, string when) =>
-        new(EditStatus.Stale, $"'{target.RelativePath}' has changed {when}; read it again before editing.", currentHash)
-            { Path = target.RelativePath };
-
-    private static EditResult AlreadyExists(RootedPath target) =>
-        FileStore.Fail(EditStatus.AlreadyExists, $"'{target.RelativePath}' already exists.", target);
-
-    private static EditResult Invalid(string message, string path) =>
-        new(EditStatus.InvalidEdit, message) { Path = path };
-
-    private static string Lines(int count) => count == 1 ? "1 line" : $"{count} lines";
-
-    private enum ChangeKind { Create, Modify, Delete }
-
-    /// <summary>A change that is ready to write.</summary>
-    /// <param name="Target">The file.</param>
-    /// <param name="Kind">Whether the file is created, modified or deleted.</param>
-    /// <param name="File">The file as loaded, or null when creating it.</param>
-    /// <param name="Bytes">The new file contents (empty for a delete).</param>
-    /// <param name="NewHash">The hash of <paramref name="Bytes"/>; null for a delete.</param>
-    /// <param name="Preview">The result to show BeforeWrite, and to return (with the new hash) once written.</param>
-    private sealed record PendingWrite(RootedPath Target, ChangeKind Kind, LoadedFile? File, byte[] Bytes, string? NewHash, EditResult Preview);
-
-    private union PrepareOutcome(PendingWrite, EditResult);
 }

@@ -15,9 +15,6 @@ internal readonly record struct TextSpan(int Start, int Length, string NewText)
 /// <summary>What an edit wants to change, and how to describe it on success.</summary>
 internal sealed record EditPlan(IReadOnlyList<TextSpan> Spans, string Message);
 
-/// <summary>Either the plan for an edit, or the result explaining why it cannot be made.</summary>
-internal union PlanOutcome(EditPlan, EditResult);
-
 internal static class Spans
 {
     /// <summary>

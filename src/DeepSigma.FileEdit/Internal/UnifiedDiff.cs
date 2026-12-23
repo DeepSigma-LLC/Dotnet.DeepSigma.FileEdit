@@ -5,24 +5,24 @@ namespace DeepSigma.FileEdit.Internal;
 /// <summary>
 /// Builds a unified diff (3 lines of context) from the spans an edit applied, rather than by diffing whole files:
 /// each span is widened to the full lines it touches, nearby regions are merged, and lines that come out the same
-/// at the start and end of a region are trimmed. The cost is proportional to the changed regions plus one pass to
-/// index the lines. Lines are written without their line endings; a line that has none (the last line of a file
-/// with no final newline) is followed by "\ No newline at end of file". The output is accepted by ApplyPatch.
+/// at the start and end of a region are trimmed. The cost is proportional to the changed regions; the old text's line
+/// index is reused from the document. Lines are written without their line endings; a line that has none (the last
+/// line of a file with no final newline) is followed by "\ No newline at end of file". The output is accepted by
+/// ApplyPatch.
 /// </summary>
 internal static class UnifiedDiff
 {
     private const int Context = 3;
 
     /// <param name="path">The file's path relative to the root, used in the "---"/"+++" headers.</param>
-    /// <param name="oldText">The text before the edit ("" for a file being created).</param>
+    /// <param name="old">The text before the edit, with its line index ("" for a file being created).</param>
     /// <param name="sorted">The spans, sorted and non-overlapping, as returned by <see cref="Spans.TryApply"/>.</param>
     /// <param name="oldExists">False when the file is being created ("--- /dev/null").</param>
     /// <param name="newExists">False when the file is being deleted ("+++ /dev/null").</param>
     /// <returns>The diff, or "" when the edit changes an existing file's text not at all.</returns>
-    public static string Build(string path, string oldText, IReadOnlyList<TextSpan> sorted, bool oldExists = true, bool newExists = true)
+    public static string Build(string path, LineIndex old, IReadOnlyList<TextSpan> sorted, bool oldExists = true, bool newExists = true)
     {
-        int[] starts = TextDocument.ComputeLineStarts(oldText);
-        var changes = FindChanges(oldText, starts, sorted);
+        var changes = FindChanges(old, sorted);
         if (changes.Count == 0 && oldExists && newExists)
             return ""; // creating or deleting an empty file still gets its headers
 
@@ -30,6 +30,7 @@ internal static class UnifiedDiff
         diff.Append(oldExists ? $"--- a/{path}\n" : "--- /dev/null\n");
         diff.Append(newExists ? $"+++ b/{path}\n" : "+++ /dev/null\n");
 
+        // Line positions below are 0-based (line n is old.Line(n + 1)); headers convert to 1-based.
         int delta = 0; // new line number minus old line number, before the current hunk
         for (int first = 0; first < changes.Count;)
         {
@@ -39,7 +40,7 @@ internal static class UnifiedDiff
                 last++;
 
             int hunkStart = Math.Max(0, changes[first].OldStart - Context);
-            int hunkEnd = Math.Min(starts.Length, changes[last].OldEnd + Context);
+            int hunkEnd = Math.Min(old.Count, changes[last].OldEnd + Context);
             int oldCount = hunkEnd - hunkStart;
             int hunkDelta = 0;
             for (int i = first; i <= last; i++)
@@ -53,7 +54,7 @@ internal static class UnifiedDiff
             {
                 var change = changes[i];
                 for (; line < change.OldStart; line++)
-                    AppendLine(diff, ' ', OldLine(oldText, starts, line));
+                    AppendLine(diff, ' ', old.Line(line + 1));
                 foreach (var removed in change.OldLines)
                     AppendLine(diff, '-', removed);
                 foreach (var added in change.NewLines)
@@ -61,7 +62,7 @@ internal static class UnifiedDiff
                 line = change.OldEnd;
             }
             for (; line < hunkEnd; line++)
-                AppendLine(diff, ' ', OldLine(oldText, starts, line));
+                AppendLine(diff, ' ', old.Line(line + 1));
 
             delta += hunkDelta;
             first = last + 1;
@@ -69,17 +70,17 @@ internal static class UnifiedDiff
         return diff.ToString();
     }
 
-    /// <summary>A replaced block of whole lines. Line indexes are 0-based, in the old text.</summary>
+    /// <summary>A replaced block of whole lines. Line positions are 0-based, in the old text.</summary>
     private sealed record Change(int OldStart, string[] OldLines, string[] NewLines)
     {
         public int OldEnd => OldStart + OldLines.Length;
     }
 
-    private static List<Change> FindChanges(string oldText, int[] starts, IReadOnlyList<TextSpan> sorted)
+    private static List<Change> FindChanges(LineIndex old, IReadOnlyList<TextSpan> sorted)
     {
         List<Change> changes = [];
-        int lineCount = starts.Length;
-        bool endsWithNewline = oldText.Length > 0 && oldText[^1] is '\n' or '\r';
+        string oldText = old.Text;
+        int lineCount = old.Count;
 
         for (int i = 0; i < sorted.Count;)
         {
@@ -91,10 +92,8 @@ internal static class UnifiedDiff
             while (j + 1 < sorted.Count && FirstLine(sorted[j + 1].Start) <= regionEnd)
                 regionEnd = Math.Max(regionEnd, EndLine(sorted[++j].End));
 
-            int startOffset = regionStart < lineCount ? starts[regionStart] : oldText.Length;
-            int endOffset = regionEnd < lineCount ? starts[regionEnd] : oldText.Length;
-            string oldRegion = oldText[startOffset..endOffset];
-
+            int startOffset = OffsetOf(regionStart);
+            int endOffset = OffsetOf(regionEnd);
             var newRegion = new StringBuilder();
             int position = startOffset;
             for (int k = i; k <= j; k++)
@@ -104,11 +103,9 @@ internal static class UnifiedDiff
             }
             newRegion.Append(oldText, position, endOffset - position);
 
-            string[] oldLines = SplitLines(oldRegion);
-            string[] newLines = SplitLines(newRegion.ToString());
-            int prefix = 0;
-            while (prefix < oldLines.Length && prefix < newLines.Length && oldLines[prefix] == newLines[prefix])
-                prefix++;
+            string[] oldLines = oldText[startOffset..endOffset].SplitLinesWithEndings();
+            string[] newLines = newRegion.ToString().SplitLinesWithEndings();
+            int prefix = oldLines.AsSpan().CommonPrefixLength(newLines);
             int suffix = 0;
             while (suffix < oldLines.Length - prefix && suffix < newLines.Length - prefix
                    && oldLines[^(suffix + 1)] == newLines[^(suffix + 1)])
@@ -120,34 +117,18 @@ internal static class UnifiedDiff
         }
         return changes;
 
+        // The offset where 0-based line `line` starts (the end of the text for one past the last line).
+        int OffsetOf(int line) => line < lineCount ? old.Start(line + 1) : oldText.Length;
+
         // The line a span starts on. At the very end of the text it is a new line after the last one, unless
         // the last line has no line ending, in which case new text joins that line.
         int FirstLine(int offset) =>
-            offset < oldText.Length ? LineIndex(starts, offset)
-            : endsWithNewline || lineCount == 0 ? lineCount : lineCount - 1;
+            offset < oldText.Length ? old.LineOf(offset) - 1
+            : oldText.EndsWithNewline || lineCount == 0 ? lineCount : lineCount - 1;
 
         // One past the line a span ends on (always including the line its end offset falls in).
-        int EndLine(int offset) => offset < oldText.Length ? LineIndex(starts, offset) + 1 : lineCount;
+        int EndLine(int offset) => offset < oldText.Length ? old.LineOf(offset) : lineCount;
     }
-
-    private static int LineIndex(int[] starts, int offset)
-    {
-        int index = Array.BinarySearch(starts, offset);
-        return index >= 0 ? index : ~index - 1;
-    }
-
-    /// <summary>Splits text into lines, each keeping its line ending, using the shared line definition.</summary>
-    private static string[] SplitLines(string text)
-    {
-        int[] starts = TextDocument.ComputeLineStarts(text);
-        var lines = new string[starts.Length];
-        for (int i = 0; i < starts.Length; i++)
-            lines[i] = text[starts[i]..(i + 1 < starts.Length ? starts[i + 1] : text.Length)];
-        return lines;
-    }
-
-    private static string OldLine(string text, int[] starts, int line) =>
-        text[starts[line]..(line + 1 < starts.Length ? starts[line + 1] : text.Length)];
 
     // In unified diffs an empty range is numbered by the line before it.
     private static int HeaderStart(int zeroBasedStart, int count) => count == 0 ? zeroBasedStart : zeroBasedStart + 1;

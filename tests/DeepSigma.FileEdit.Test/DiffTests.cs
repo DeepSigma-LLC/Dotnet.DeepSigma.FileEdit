@@ -1,20 +1,12 @@
 namespace DeepSigma.FileEdit.Test;
 
 /// <summary>Exact diff output, produced through dry runs on real files.</summary>
-public sealed class DiffTests : IDisposable
+public sealed class DiffTests : FileEditTestBase
 {
-    private readonly TempDirectory _dir = new();
-    private static CancellationToken Ct => TempDirectory.Ct;
-    private static readonly EditOptions DryRun = new() { DryRun = true };
-
-    public void Dispose() => _dir.Dispose();
-
-    private static string Numbered(int count) => string.Concat(Enumerable.Range(1, count).Select(i => $"{i}\n"));
-
     private async Task<string> ReplaceDiff(string file, string oldText, string newText, bool all = false)
     {
-        _dir.WriteText("f.txt", file);
-        var result = await _dir.Editor.ReplaceAsync("f.txt", oldText, newText, all, DryRun, Ct);
+        Dir.WriteText("f.txt", file);
+        var result = await Editor.ReplaceAsync("f.txt", oldText, newText, all, DryRun, Ct);
         Assert.Equal(EditStatus.Success, result.Status);
         return result.Diff!;
     }
@@ -128,9 +120,9 @@ public sealed class DiffTests : IDisposable
     [Fact]
     public async Task AddingAFinalNewline_IsAChange()
     {
-        _dir.WriteText("f.txt", "a");
+        Dir.WriteText("f.txt", "a");
 
-        var result = await _dir.Editor.OverwriteAsync("f.txt", "a\n", DryRun, Ct);
+        var result = await Editor.OverwriteAsync("f.txt", "a\n", DryRun, Ct);
 
         Assert.Equal("--- a/f.txt\n+++ b/f.txt\n@@ -1,1 +1,1 @@\n-a\n\\ No newline at end of file\n+a\n", result.Diff);
     }
@@ -154,9 +146,9 @@ public sealed class DiffTests : IDisposable
     [Fact]
     public async Task Overwrite_ShowsOnlyTheLinesThatChanged()
     {
-        _dir.WriteText("f.txt", Numbered(10));
+        Dir.WriteText("f.txt", Numbered(10));
 
-        var result = await _dir.Editor.OverwriteAsync("f.txt", Numbered(10).Replace("5\n", "five\n"), DryRun, Ct);
+        var result = await Editor.OverwriteAsync("f.txt", Numbered(10).Replace("5\n", "five\n"), DryRun, Ct);
 
         Assert.Contains("@@ -2,7 +2,7 @@\n 2\n 3\n 4\n-5\n+five\n 6\n 7\n 8\n", result.Diff);
     }
@@ -164,9 +156,9 @@ public sealed class DiffTests : IDisposable
     [Fact]
     public async Task Overwrite_OfAnEmptyFile()
     {
-        _dir.WriteText("f.txt", "");
+        Dir.WriteText("f.txt", "");
 
-        var result = await _dir.Editor.OverwriteAsync("f.txt", "a\nb\n", DryRun, Ct);
+        var result = await Editor.OverwriteAsync("f.txt", "a\nb\n", DryRun, Ct);
 
         Assert.Equal("--- a/f.txt\n+++ b/f.txt\n@@ -0,0 +1,2 @@\n+a\n+b\n", result.Diff);
     }
@@ -174,7 +166,7 @@ public sealed class DiffTests : IDisposable
     [Fact]
     public async Task Create_OfAnEmptyFile_HasHeadersOnly()
     {
-        var result = await _dir.Editor.CreateAsync("e.txt", "", DryRun, Ct);
+        var result = await Editor.CreateAsync("e.txt", "", DryRun, Ct);
 
         Assert.Equal("--- /dev/null\n+++ b/e.txt\n", result.Diff);
     }
@@ -182,7 +174,7 @@ public sealed class DiffTests : IDisposable
     [Fact]
     public async Task PathsInHeaders_UseForwardSlashes()
     {
-        var result = await _dir.Editor.CreateAsync(Path.Combine("src", "deep", "f.txt"), "x", DryRun, Ct);
+        var result = await Editor.CreateAsync(Path.Combine("src", "deep", "f.txt"), "x", DryRun, Ct);
 
         Assert.StartsWith("--- /dev/null\n+++ b/src/deep/f.txt\n", result.Diff);
     }

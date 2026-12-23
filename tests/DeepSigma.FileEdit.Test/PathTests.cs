@@ -1,12 +1,7 @@
 namespace DeepSigma.FileEdit.Test;
 
-public sealed class PathTests : IDisposable
+public sealed class PathTests : FileEditTestBase
 {
-    private readonly TempDirectory _dir = new();
-    private static CancellationToken Ct => TempDirectory.Ct;
-
-    public void Dispose() => _dir.Dispose();
-
     [Theory]
     [InlineData("../escape.txt")]
     [InlineData("sub/../../escape.txt")]
@@ -16,12 +11,12 @@ public sealed class PathTests : IDisposable
     [InlineData("   ")]
     public async Task PathsNotStrictlyInsideRoot_AreInvalidEdit_AndNothingIsWritten(string path)
     {
-        var create = await _dir.Editor.CreateAsync(path, "x", ct: Ct);
-        var read = await _dir.Editor.ReadAsync(path, ct: Ct);
+        var create = await Editor.CreateAsync(path, "x", ct: Ct);
+        var read = await Editor.ReadAsync(path, ct: Ct);
 
         Assert.Equal(EditStatus.InvalidEdit, create.Status);
         Assert.Equal(EditStatus.InvalidEdit, read.Status);
-        Assert.False(File.Exists(Path.Combine(_dir.Root, "..", "escape.txt")));
+        Assert.False(File.Exists(Path.Combine(Dir.Root, "..", "escape.txt")));
     }
 
     [Fact]
@@ -29,7 +24,7 @@ public sealed class PathTests : IDisposable
     {
         string outside = Path.Combine(Path.GetTempPath(), $"outside-{Guid.NewGuid():N}.txt");
 
-        var result = await _dir.Editor.CreateAsync(outside, "x", ct: Ct);
+        var result = await Editor.CreateAsync(outside, "x", ct: Ct);
 
         Assert.Equal(EditStatus.InvalidEdit, result.Status);
         Assert.False(File.Exists(outside));
@@ -39,9 +34,9 @@ public sealed class PathTests : IDisposable
     public async Task SiblingDirectoryWithRootAsPrefix_IsOutside()
     {
         // "<root>-evil" starts with the root's text but is not inside it.
-        string sibling = _dir.Root + "-evil";
+        string sibling = Dir.Root + "-evil";
 
-        var result = await _dir.Editor.CreateAsync(Path.Combine(sibling, "f.txt"), "x", ct: Ct);
+        var result = await Editor.CreateAsync(Path.Combine(sibling, "f.txt"), "x", ct: Ct);
 
         Assert.Equal(EditStatus.InvalidEdit, result.Status);
         Assert.False(Directory.Exists(sibling));
@@ -50,7 +45,7 @@ public sealed class PathTests : IDisposable
     [Fact]
     public async Task AbsolutePathInsideRoot_IsAllowed_AndReportedRelative()
     {
-        var result = await _dir.Editor.CreateAsync(_dir.Path(Path.Combine("sub", "f.txt")), "x", ct: Ct);
+        var result = await Editor.CreateAsync(Dir.Path(Path.Combine("sub", "f.txt")), "x", ct: Ct);
 
         Assert.Equal(EditStatus.Success, result.Status);
         Assert.Equal("sub/f.txt", result.Path);
@@ -59,21 +54,21 @@ public sealed class PathTests : IDisposable
     [Fact]
     public async Task DotSegmentsInsideRoot_AreNormalized()
     {
-        var result = await _dir.Editor.CreateAsync("a/./b/../c.txt", "x", ct: Ct);
+        var result = await Editor.CreateAsync("a/./b/../c.txt", "x", ct: Ct);
 
         Assert.Equal("a/c.txt", result.Path);
-        Assert.True(File.Exists(_dir.Path(Path.Combine("a", "c.txt"))));
+        Assert.True(File.Exists(Dir.Path(Path.Combine("a", "c.txt"))));
     }
 
     [Fact]
     public void MissingRoot_Throws()
     {
-        Assert.Throws<DirectoryNotFoundException>(() => new FileEditor(Path.Combine(_dir.Root, "missing")));
+        Assert.Throws<DirectoryNotFoundException>(() => new FileEditor(Path.Combine(Dir.Root, "missing")));
     }
 
     [Fact]
     public async Task NullPath_Throws()
     {
-        await Assert.ThrowsAsync<ArgumentNullException>(() => _dir.Editor.ReadAsync(null!, ct: Ct));
+        await Assert.ThrowsAsync<ArgumentNullException>(() => Editor.ReadAsync(null!, ct: Ct));
     }
 }

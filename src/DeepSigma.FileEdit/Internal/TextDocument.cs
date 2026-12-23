@@ -5,7 +5,7 @@ namespace DeepSigma.FileEdit.Internal;
 
 /// <summary>
 /// A text file decoded into memory: its text (without BOM), how to encode it back byte-for-byte
-/// (encoding and BOM), and a line index. Line endings are kept exactly as they are in <see cref="Text"/>.
+/// (encoding and BOM), and its line index. Line endings are kept exactly as they are in <see cref="Text"/>.
 /// </summary>
 internal sealed class TextDocument
 {
@@ -18,15 +18,14 @@ internal sealed class TextDocument
     private static readonly Encoding Utf32BE = new UTF32Encoding(bigEndian: true, byteOrderMark: true, throwOnInvalidCharacters: true);
 
     private readonly Encoding _encoding;
-    private readonly int[] _lineStarts;
 
     private TextDocument(string text, Encoding encoding, bool hasBom)
     {
         Text = text;
         _encoding = encoding;
         HasBom = hasBom;
-        _lineStarts = ComputeLineStarts(text);
-        DominantNewline = FindDominantNewline(text);
+        Lines = new LineIndex(text);
+        DominantNewline = text.FindDominantNewline();
     }
 
     /// <summary>The decoded text, without the BOM.</summary>
@@ -38,14 +37,14 @@ internal sealed class TextDocument
     /// <summary>The encoding's name, for messages and tests (e.g. "utf-8", "utf-16BE").</summary>
     public string EncodingName => _encoding.WebName;
 
+    /// <summary>Where each line starts, numbered as in reads and line edits.</summary>
+    public LineIndex Lines { get; }
+
     /// <summary>
     /// The most common line ending ("\r\n", "\n" or "\r"); on a tie, the one that appears first.
     /// Null when the text has no line endings.
     /// </summary>
     public string? DominantNewline { get; }
-
-    /// <summary>The number of lines. "" has 0; "a", "a\n" have 1; "a\nb" and "a\nb\n" have 2.</summary>
-    public int LineCount => _lineStarts.Length;
 
     /// <summary>A new, empty document that encodes as UTF-8 without a BOM: the format for files this library creates.</summary>
     public static TextDocument ForNewFile(string text) => new(text, Utf8NoBom, hasBom: false);
@@ -94,122 +93,6 @@ internal sealed class TextDocument
         preamble.CopyTo(bytes);
         _encoding.GetBytes(text, 0, text.Length, bytes, preamble.Length);
         return bytes;
-    }
-
-    /// <summary>The 1-based line that contains <paramref name="offset"/>.</summary>
-    public int LineOf(int offset)
-    {
-        int index = Array.BinarySearch(_lineStarts, offset);
-        return (index >= 0 ? index : ~index - 1) + 1;
-    }
-
-    /// <summary>The offset of the first character of 1-based <paramref name="line"/>.</summary>
-    public int LineStart(int line) => _lineStarts[line - 1];
-
-    /// <summary>The offset just past 1-based <paramref name="line"/>, including its line ending.</summary>
-    public int LineEnd(int line) => line < _lineStarts.Length ? _lineStarts[line] : Text.Length;
-
-    /// <summary>The offset just past the content of 1-based <paramref name="line"/>, before its line ending.</summary>
-    public int LineContentEnd(int line)
-    {
-        int end = LineEnd(line);
-        if (end > 0 && Text[end - 1] == '\n') end--;
-        if (end > LineStart(line) && Text[end - 1] == '\r') end--;
-        return end;
-    }
-
-    /// <summary>The line ending of 1-based <paramref name="line"/>: "\r\n", "\n", "\r", or "" for a last line without one.</summary>
-    public string LineEnding(int line) => Text[LineContentEnd(line)..LineEnd(line)];
-
-    /// <summary>The text of 1-based <paramref name="line"/>, without its line ending.</summary>
-    public string LineContent(int line) => Text[LineStart(line)..LineContentEnd(line)];
-
-    /// <summary>Whether the text ends with a line ending. False for empty text.</summary>
-    public bool EndsWithNewline => Text.Length > 0 && Text[^1] is '\n' or '\r';
-
-    /// <summary>
-    /// The offset where each line starts. The one definition of a line used everywhere: a line ends at "\r\n",
-    /// "\n" or "\r", and a final line ending does not start a new (empty) line.
-    /// </summary>
-    internal static int[] ComputeLineStarts(string text)
-    {
-        if (text.Length == 0)
-            return [];
-
-        List<int> starts = [0];
-        for (int i = 0; i < text.Length; i++)
-        {
-            char c = text[i];
-            if (c == '\r' && i + 1 < text.Length && text[i + 1] == '\n')
-                i++;
-            else if (c != '\r' && c != '\n')
-                continue;
-
-            if (i + 1 < text.Length)
-                starts.Add(i + 1);
-        }
-        return [.. starts];
-    }
-
-    /// <summary>
-    /// Converts every line ending in <paramref name="text"/> to <paramref name="newline"/>.
-    /// Returns the text unchanged when <paramref name="newline"/> is null.
-    /// </summary>
-    internal static string NormalizeNewlines(string text, string? newline)
-    {
-        if (newline is null || text.AsSpan().IndexOfAny('\r', '\n') < 0)
-            return text;
-
-        var builder = new StringBuilder(text.Length);
-        for (int i = 0; i < text.Length; i++)
-        {
-            char c = text[i];
-            if (c == '\r')
-            {
-                if (i + 1 < text.Length && text[i + 1] == '\n')
-                    i++;
-                builder.Append(newline);
-            }
-            else if (c == '\n')
-            {
-                builder.Append(newline);
-            }
-            else
-            {
-                builder.Append(c);
-            }
-        }
-        return builder.ToString();
-    }
-
-    private static string? FindDominantNewline(string text)
-    {
-        int crlf = 0, lf = 0, cr = 0;
-        string? first = null;
-        for (int i = 0; i < text.Length; i++)
-        {
-            string? found = null;
-            if (text[i] == '\r')
-            {
-                if (i + 1 < text.Length && text[i + 1] == '\n') { crlf++; i++; found = "\r\n"; }
-                else { cr++; found = "\r"; }
-            }
-            else if (text[i] == '\n')
-            {
-                lf++;
-                found = "\n";
-            }
-            first ??= found;
-        }
-
-        int max = Math.Max(crlf, Math.Max(lf, cr));
-        if (max == 0)
-            return null;
-
-        int CountOf(string newline) => newline switch { "\r\n" => crlf, "\n" => lf, _ => cr };
-        if (CountOf(first!) == max)
-            return first;
-        return crlf == max ? "\r\n" : lf == max ? "\n" : "\r";
     }
 
     private static (Encoding Encoding, int BomLength) DetectEncoding(ReadOnlySpan<byte> bytes) => bytes switch

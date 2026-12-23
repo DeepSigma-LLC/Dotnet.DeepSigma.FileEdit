@@ -16,8 +16,8 @@ internal readonly record struct HunkLine(char Kind, string Text);
 /// <param name="NewNoNewline">"\ No newline at end of file" followed the hunk's last new line.</param>
 internal sealed record Hunk(int OldStart, int OldCount, string Header, List<HunkLine> Lines, bool OldNoNewline, bool NewNoNewline)
 {
-    /// <summary>The lines the hunk expects to find: context and removed lines, in order.</summary>
-    public string[] OldLines => [.. Lines.Where(l => l.Kind != '+').Select(l => l.Text)];
+    /// <summary>The lines the hunk expects to find: context and removed lines, in order. Computed once.</summary>
+    public string[] OldLines => field ??= [.. Lines.Where(l => l.Kind != '+').Select(l => l.Text)];
 }
 
 /// <summary>One file's section of a patch. A null path is /dev/null: the file is created (old) or deleted (new).</summary>
@@ -40,7 +40,7 @@ internal static partial class PatchParser
     public static bool TryParse(string patch, out List<FilePatch> files, [NotNullWhen(false)] out string? error)
     {
         files = [];
-        string[] lines = TextDocument.NormalizeNewlines(patch, "\n").Split('\n');
+        string[] lines = patch.NormalizeNewlines("\n").Split('\n');
         int count = lines.Length > 0 && lines[^1].Length == 0 ? lines.Length - 1 : lines.Length;
 
         for (int i = 0; i < count;)

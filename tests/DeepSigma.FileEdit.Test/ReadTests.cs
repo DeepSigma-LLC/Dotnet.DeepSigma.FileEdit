@@ -2,13 +2,8 @@ using System.Text;
 
 namespace DeepSigma.FileEdit.Test;
 
-public sealed class ReadTests : IDisposable
+public sealed class ReadTests : FileEditTestBase
 {
-    private readonly TempDirectory _dir = new();
-    private static CancellationToken Ct => TempDirectory.Ct;
-
-    public void Dispose() => _dir.Dispose();
-
     [Theory]
     [InlineData("a\nb\nc\n")]
     [InlineData("a\r\nb\r\nc\r\n")]
@@ -17,14 +12,14 @@ public sealed class ReadTests : IDisposable
     [InlineData("a\nb\nc")]
     public async Task WholeFile_ReturnsExactText_AndWholeFileHash(string text)
     {
-        _dir.WriteText("f.txt", text);
+        Dir.WriteText("f.txt", text);
 
-        var result = await _dir.Editor.ReadAsync("f.txt", ct: Ct);
+        var result = await Editor.ReadAsync("f.txt", ct: Ct);
 
         Assert.Equal(EditStatus.Success, result.Status);
         Assert.Equal(text, result.Content);
         Assert.Equal(3, result.TotalLines);
-        Assert.Equal(TempDirectory.Sha256(_dir.ReadBytes("f.txt")), result.Hash);
+        Assert.Equal(TempDirectory.Sha256(Dir.ReadBytes("f.txt")), result.Hash);
         Assert.Equal("f.txt", result.Path);
     }
 
@@ -39,9 +34,9 @@ public sealed class ReadTests : IDisposable
     [InlineData("a\r\rb", 3)]
     public async Task TotalLines_FollowsTheLineDefinition(string text, int expected)
     {
-        _dir.WriteText("f.txt", text);
+        Dir.WriteText("f.txt", text);
 
-        var result = await _dir.Editor.ReadAsync("f.txt", ct: Ct);
+        var result = await Editor.ReadAsync("f.txt", ct: Ct);
 
         Assert.Equal(expected, result.TotalLines);
     }
@@ -52,22 +47,22 @@ public sealed class ReadTests : IDisposable
     [InlineData("1\n2\r\n3\r4\n5", "2\r\n3\r4\n")]
     public async Task Range_ReturnsThoseLines_WithOriginalEndings(string text, string expected)
     {
-        _dir.WriteText("f.txt", text);
+        Dir.WriteText("f.txt", text);
 
-        var result = await _dir.Editor.ReadAsync("f.txt", 2, 4, Ct);
+        var result = await Editor.ReadAsync("f.txt", 2, 4, Ct);
 
         Assert.Equal(EditStatus.Success, result.Status);
         Assert.Equal(expected, result.Content);
         Assert.Equal(5, result.TotalLines);
-        Assert.Equal(TempDirectory.Sha256(_dir.ReadBytes("f.txt")), result.Hash); // whole file, not the range
+        Assert.Equal(TempDirectory.Sha256(Dir.ReadBytes("f.txt")), result.Hash); // whole file, not the range
     }
 
     [Fact]
     public async Task Range_EndPastEnd_IsClamped()
     {
-        _dir.WriteText("f.txt", "1\n2\n3");
+        Dir.WriteText("f.txt", "1\n2\n3");
 
-        var result = await _dir.Editor.ReadAsync("f.txt", 2, 200, Ct);
+        var result = await Editor.ReadAsync("f.txt", 2, 200, Ct);
 
         Assert.Equal("2\n3", result.Content);
         Assert.Contains("2-3 of 3", result.Message);
@@ -76,9 +71,9 @@ public sealed class ReadTests : IDisposable
     [Fact]
     public async Task Range_OnlyStart_ReadsToEnd()
     {
-        _dir.WriteText("f.txt", "1\n2\n3\n");
+        Dir.WriteText("f.txt", "1\n2\n3\n");
 
-        var result = await _dir.Editor.ReadAsync("f.txt", startLine: 3, ct: Ct);
+        var result = await Editor.ReadAsync("f.txt", startLine: 3, ct: Ct);
 
         Assert.Equal("3\n", result.Content);
     }
@@ -86,9 +81,9 @@ public sealed class ReadTests : IDisposable
     [Fact]
     public async Task Range_OnlyEnd_ReadsFromStart()
     {
-        _dir.WriteText("f.txt", "1\n2\n3\n");
+        Dir.WriteText("f.txt", "1\n2\n3\n");
 
-        var result = await _dir.Editor.ReadAsync("f.txt", endLine: 1, ct: Ct);
+        var result = await Editor.ReadAsync("f.txt", endLine: 1, ct: Ct);
 
         Assert.Equal("1\n", result.Content);
     }
@@ -101,9 +96,9 @@ public sealed class ReadTests : IDisposable
     [InlineData(null, 0)]
     public async Task InvalidRange_IsInvalidEdit(int? start, int? end)
     {
-        _dir.WriteText("f.txt", "1\n2\n3\n");
+        Dir.WriteText("f.txt", "1\n2\n3\n");
 
-        var result = await _dir.Editor.ReadAsync("f.txt", start, end, Ct);
+        var result = await Editor.ReadAsync("f.txt", start, end, Ct);
 
         Assert.Equal(EditStatus.InvalidEdit, result.Status);
         Assert.Null(result.Content);
@@ -112,22 +107,22 @@ public sealed class ReadTests : IDisposable
     [Fact]
     public async Task EmptyFile_ReadsAsEmpty_WithOrWithoutRange()
     {
-        _dir.WriteText("f.txt", "");
+        Dir.WriteText("f.txt", "");
 
-        var whole = await _dir.Editor.ReadAsync("f.txt", ct: Ct);
-        var range = await _dir.Editor.ReadAsync("f.txt", 1, 10, Ct);
+        var whole = await Editor.ReadAsync("f.txt", ct: Ct);
+        var range = await Editor.ReadAsync("f.txt", 1, 10, Ct);
 
         Assert.Equal(("", 0), (whole.Content, whole.TotalLines));
         Assert.Equal(("", 0), (range.Content, range.TotalLines));
-        Assert.Equal(EditStatus.InvalidEdit, (await _dir.Editor.ReadAsync("f.txt", 2, ct: Ct)).Status);
+        Assert.Equal(EditStatus.InvalidEdit, (await Editor.ReadAsync("f.txt", 2, ct: Ct)).Status);
     }
 
     [Fact]
     public async Task Utf8Bom_IsNotPartOfContent()
     {
-        _dir.WriteBytes("f.txt", [0xEF, 0xBB, 0xBF, .. "hi\n"u8]);
+        Dir.WriteBytes("f.txt", [0xEF, 0xBB, 0xBF, .. "hi\n"u8]);
 
-        var result = await _dir.Editor.ReadAsync("f.txt", ct: Ct);
+        var result = await Editor.ReadAsync("f.txt", ct: Ct);
 
         Assert.Equal("hi\n", result.Content);
     }
@@ -140,9 +135,9 @@ public sealed class ReadTests : IDisposable
     public async Task BomEncodings_AreDecoded(string encodingName)
     {
         var encoding = Encoding.GetEncoding(encodingName);
-        _dir.WriteBytes("f.txt", [.. encoding.GetPreamble(), .. encoding.GetBytes("héllo\r\nwörld\r\n")]);
+        Dir.WriteBytes("f.txt", [.. encoding.GetPreamble(), .. encoding.GetBytes("héllo\r\nwörld\r\n")]);
 
-        var result = await _dir.Editor.ReadAsync("f.txt", 2, 2, Ct);
+        var result = await Editor.ReadAsync("f.txt", 2, 2, Ct);
 
         Assert.Equal(EditStatus.Success, result.Status);
         Assert.Equal("wörld\r\n", result.Content);
@@ -151,9 +146,9 @@ public sealed class ReadTests : IDisposable
     [Fact]
     public async Task Binary_IsUnsupported()
     {
-        _dir.WriteBytes("f.bin", [0x41, 0x00, 0x42]);
+        Dir.WriteBytes("f.bin", [0x41, 0x00, 0x42]);
 
-        var result = await _dir.Editor.ReadAsync("f.bin", ct: Ct);
+        var result = await Editor.ReadAsync("f.bin", ct: Ct);
 
         Assert.Equal(EditStatus.Unsupported, result.Status);
         Assert.Contains("binary", result.Message);
@@ -163,9 +158,9 @@ public sealed class ReadTests : IDisposable
     [Fact]
     public async Task InvalidUtf8_IsUnsupported()
     {
-        _dir.WriteBytes("f.txt", [0x63, 0x61, 0x66, 0xE9]); // "café" in Latin-1
+        Dir.WriteBytes("f.txt", [0x63, 0x61, 0x66, 0xE9]); // "café" in Latin-1
 
-        var result = await _dir.Editor.ReadAsync("f.txt", ct: Ct);
+        var result = await Editor.ReadAsync("f.txt", ct: Ct);
 
         Assert.Equal(EditStatus.Unsupported, result.Status);
         Assert.Contains("not valid UTF-8", result.Message);
@@ -174,7 +169,7 @@ public sealed class ReadTests : IDisposable
     [Fact]
     public async Task Missing_IsNotFound()
     {
-        var result = await _dir.Editor.ReadAsync("nope.txt", ct: Ct);
+        var result = await Editor.ReadAsync("nope.txt", ct: Ct);
 
         Assert.Equal(EditStatus.NotFound, result.Status);
         Assert.Null(result.Hash);
@@ -183,7 +178,7 @@ public sealed class ReadTests : IDisposable
     [Fact]
     public async Task MissingDirectory_IsNotFound()
     {
-        var result = await _dir.Editor.ReadAsync("no/such/dir/f.txt", ct: Ct);
+        var result = await Editor.ReadAsync("no/such/dir/f.txt", ct: Ct);
 
         Assert.Equal(EditStatus.NotFound, result.Status);
     }
@@ -191,9 +186,9 @@ public sealed class ReadTests : IDisposable
     [Fact]
     public async Task Directory_IsInvalidEdit()
     {
-        Directory.CreateDirectory(_dir.Path("sub"));
+        Directory.CreateDirectory(Dir.Path("sub"));
 
-        var result = await _dir.Editor.ReadAsync("sub", ct: Ct);
+        var result = await Editor.ReadAsync("sub", ct: Ct);
 
         Assert.Equal(EditStatus.InvalidEdit, result.Status);
     }
@@ -218,5 +213,35 @@ public sealed class ReadTests : IDisposable
         var result = await dir.Editor.ReadAsync("f.txt", ct: Ct);
 
         Assert.Equal(EditStatus.Success, result.Status);
+    }
+
+    [Fact]
+    public async Task FileRewrittenInPlaceByAnotherWriter_IsReportedAsAStatus_NeverAnException()
+    {
+        // Another program rewriting the file in place (truncate, then write) can shrink or grow it under a read.
+        // The read must turn that into a status (IoError "changed while it was being read") rather than let an
+        // exception such as EndOfStreamException escape. Timing decides which reads hit it, so this is a stress
+        // test: it asserts every outcome is a status, not that the race was hit on a given run.
+        string full = Dir.Path("f.txt");
+        Dir.WriteText("f.txt", "start\n");
+        using var stop = new CancellationTokenSource();
+        var writer = Task.Run(async () =>
+        {
+            var random = new Random(42);
+            while (!stop.IsCancellationRequested)
+            {
+                try { File.WriteAllText(full, new string('x', random.Next(1, 200_000))); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { } // the reader holds it
+                await Task.Yield();
+            }
+        }, Ct);
+
+        HashSet<EditStatus> seen = [];
+        for (int i = 0; i < 300; i++)
+            seen.Add((await Editor.ReadAsync("f.txt", ct: Ct)).Status);
+        await stop.CancelAsync();
+        await writer;
+
+        Assert.Subset(new HashSet<EditStatus> { EditStatus.Success, EditStatus.IoError }, seen);
     }
 }

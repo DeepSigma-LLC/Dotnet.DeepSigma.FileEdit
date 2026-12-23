@@ -11,7 +11,7 @@ namespace DeepSigma.FileEdit;
 /// Pass it as an expected hash on the next edit to detect changes made in between. Null when the file could not be read.
 /// </param>
 /// <param name="Diff">A unified diff of the change. Only produced when it is needed (a dry run, or for a BeforeWrite callback).</param>
-public sealed record EditResult(EditStatus Status, string Message, string? Hash = null, string? Diff = null)
+public sealed partial record EditResult(EditStatus Status, string Message, string? Hash = null, string? Diff = null)
 {
     /// <summary>The file, relative to the editor's root, with '/' separators.</summary>
     public string? Path { get; init; }

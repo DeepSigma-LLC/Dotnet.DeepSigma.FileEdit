@@ -4,41 +4,27 @@ using System.Text.Json.Serialization;
 
 namespace DeepSigma.FileEdit.Test;
 
-public sealed class EditLinesTests : IDisposable
+public sealed class EditLinesTests : FileEditTestBase
 {
-    private readonly TempDirectory _dir = new();
-    private static CancellationToken Ct => TempDirectory.Ct;
-
-    public void Dispose() => _dir.Dispose();
-
-    private static string Numbered(int count, string newline = "\n") =>
-        string.Concat(Enumerable.Range(1, count).Select(i => $"{i}{newline}"));
-
     private async Task<EditResult> Edit(string file, params LineEdit[] edits)
     {
-        _dir.WriteText("f.txt", file);
-        return await _dir.Editor.EditLinesAsync("f.txt", edits, ct: Ct);
+        Dir.WriteText("f.txt", file);
+        return await Editor.EditLinesAsync("f.txt", edits, ct: Ct);
     }
 
     private async Task AssertEdits(string file, string expected, params LineEdit[] edits)
     {
         var result = await Edit(file, edits);
         Assert.True(result.Succeeded, result.Message);
-        Assert.Equal(expected, _dir.ReadText("f.txt"));
-        Assert.Equal(TempDirectory.Sha256(_dir.ReadBytes("f.txt")), result.Hash);
-        _dir.AssertNoTempFiles();
+        Assert.Equal(expected, Dir.ReadText("f.txt"));
+        Assert.Equal(TempDirectory.Sha256(Dir.ReadBytes("f.txt")), result.Hash);
+        Dir.AssertNoTempFiles();
     }
 
-    private async Task AssertRejected(EditStatus status, string file, string messagePart, params LineEdit?[] edits)
+    private Task AssertRejected(EditStatus status, string file, string messagePart, params LineEdit?[] edits)
     {
-        _dir.WriteText("f.txt", file);
-        byte[] before = _dir.ReadBytes("f.txt");
-
-        var result = await _dir.Editor.EditLinesAsync("f.txt", edits!, ct: Ct);
-
-        Assert.Equal(status, result.Status);
-        Assert.Contains(messagePart, result.Message);
-        _dir.AssertUnchanged("f.txt", before);
+        Dir.WriteText("f.txt", file);
+        return AssertNothingChanges(() => Editor.EditLinesAsync("f.txt", edits!, ct: Ct), status, messagePart);
     }
 
     // ---- Basic operations ----
@@ -186,11 +172,11 @@ public sealed class EditLinesTests : IDisposable
     public async Task EncodingAndBom_ArePreserved(string encodingName)
     {
         var encoding = Encoding.GetEncoding(encodingName);
-        _dir.WriteBytes("f.txt", [.. encoding.GetPreamble(), .. encoding.GetBytes("ä\r\nö\r\n")]);
+        Dir.WriteBytes("f.txt", [.. encoding.GetPreamble(), .. encoding.GetBytes("ä\r\nö\r\n")]);
 
-        await _dir.Editor.EditLinesAsync("f.txt", [LineEdit.Replace(2, 2, "ü")], ct: Ct);
+        await Editor.EditLinesAsync("f.txt", [LineEdit.Replace(2, 2, "ü")], ct: Ct);
 
-        Assert.Equal([.. encoding.GetPreamble(), .. encoding.GetBytes("ä\r\nü\r\n")], _dir.ReadBytes("f.txt"));
+        Assert.Equal([.. encoding.GetPreamble(), .. encoding.GetBytes("ä\r\nü\r\n")], Dir.ReadBytes("f.txt"));
     }
 
     // ---- Expected text ----
@@ -280,7 +266,7 @@ public sealed class EditLinesTests : IDisposable
     [Fact]
     public async Task Missing_IsNotFound()
     {
-        var result = await _dir.Editor.EditLinesAsync("nope.txt", [LineEdit.Insert(1, "x")], ct: Ct);
+        var result = await Editor.EditLinesAsync("nope.txt", [LineEdit.Insert(1, "x")], ct: Ct);
 
         Assert.Equal(EditStatus.NotFound, result.Status);
     }
@@ -290,10 +276,10 @@ public sealed class EditLinesTests : IDisposable
     [Fact]
     public async Task DryRun_ReturnsTheDiff_AndWritesNothing()
     {
-        _dir.WriteText("f.txt", Numbered(10));
-        byte[] before = _dir.ReadBytes("f.txt");
+        Dir.WriteText("f.txt", Numbered(10));
+        byte[] before = Dir.ReadBytes("f.txt");
 
-        var result = await _dir.Editor.EditLinesAsync("f.txt",
+        var result = await Editor.EditLinesAsync("f.txt",
             [LineEdit.Insert(1, "top"), LineEdit.Replace(9, 9, "nine")], new() { DryRun = true }, Ct);
 
         Assert.Equal("""
@@ -313,19 +299,19 @@ public sealed class EditLinesTests : IDisposable
              10
 
             """.ReplaceLineEndings("\n"), result.Diff);
-        _dir.AssertUnchanged("f.txt", before);
+        Dir.AssertUnchanged("f.txt", before);
     }
 
     [Fact]
     public async Task ExpectedHash_Mismatch_IsStale_AndUnchanged()
     {
-        _dir.WriteText("f.txt", "a\n");
-        byte[] before = _dir.ReadBytes("f.txt");
+        Dir.WriteText("f.txt", "a\n");
+        byte[] before = Dir.ReadBytes("f.txt");
 
-        var result = await _dir.Editor.EditLinesAsync("f.txt", [LineEdit.Delete(1, 1)], new() { ExpectedHash = "0000" }, Ct);
+        var result = await Editor.EditLinesAsync("f.txt", [LineEdit.Delete(1, 1)], new() { ExpectedHash = "0000" }, Ct);
 
         Assert.Equal(EditStatus.Stale, result.Status);
-        _dir.AssertUnchanged("f.txt", before);
+        Dir.AssertUnchanged("f.txt", before);
     }
 
     [Fact]
@@ -341,13 +327,13 @@ public sealed class EditLinesTests : IDisposable
     [Fact]
     public async Task ParallelBatchesOnOneFile_NoUpdateIsLost()
     {
-        _dir.WriteText("f.txt", "END\n");
+        Dir.WriteText("f.txt", "END\n");
 
         var results = await Task.WhenAll(Enumerable.Range(0, 25).Select(i =>
-            Task.Run(() => _dir.Editor.EditLinesAsync("f.txt", [LineEdit.Insert(1, $"line {i}")], ct: Ct), Ct)));
+            Task.Run(() => Editor.EditLinesAsync("f.txt", [LineEdit.Insert(1, $"line {i}")], ct: Ct), Ct)));
 
         Assert.All(results, r => Assert.Equal(EditStatus.Success, r.Status));
-        string text = _dir.ReadText("f.txt");
+        string text = Dir.ReadText("f.txt");
         Assert.All(Enumerable.Range(0, 25), i => Assert.Contains($"line {i}\n", text));
         Assert.EndsWith("END\n", text);
     }
@@ -357,13 +343,13 @@ public sealed class EditLinesTests : IDisposable
     {
         string[] names = [.. Enumerable.Range(0, 20).Select(i => $"f{i}.txt")];
         foreach (var n in names)
-            _dir.WriteText(n, "a\nb\n");
+            Dir.WriteText(n, "a\nb\n");
 
         var results = await Task.WhenAll(names.Select(n =>
-            Task.Run(() => _dir.Editor.EditLinesAsync(n, [LineEdit.Replace(2, 2, n)], ct: Ct), Ct)));
+            Task.Run(() => Editor.EditLinesAsync(n, [LineEdit.Replace(2, 2, n)], ct: Ct), Ct)));
 
         Assert.All(results, r => Assert.Equal(EditStatus.Success, r.Status));
-        Assert.All(names, n => Assert.Equal($"a\n{n}\n", _dir.ReadText(n)));
+        Assert.All(names, n => Assert.Equal($"a\n{n}\n", Dir.ReadText(n)));
     }
 
     // ---- JSON from an agent's tool call ----
@@ -380,11 +366,11 @@ public sealed class EditLinesTests : IDisposable
             """;
         var options = new JsonSerializerOptions(JsonSerializerDefaults.Web) { Converters = { new JsonStringEnumConverter() } };
         var edits = JsonSerializer.Deserialize<List<LineEdit>>(json, options)!;
-        _dir.WriteText("f.txt", "a\nb\nc\nd\ne\n");
+        Dir.WriteText("f.txt", "a\nb\nc\nd\ne\n");
 
-        var result = await _dir.Editor.EditLinesAsync("f.txt", edits, ct: Ct);
+        var result = await Editor.EditLinesAsync("f.txt", edits, ct: Ct);
 
         Assert.Equal(EditStatus.Success, result.Status);
-        Assert.Equal("header\na\nB\nC\ne\n", _dir.ReadText("f.txt"));
+        Assert.Equal("header\na\nB\nC\ne\n", Dir.ReadText("f.txt"));
     }
 }

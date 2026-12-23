@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="DeepSigma.FileEdit.Test/DeepSigma.FileEdit.Test.csproj" />
+  <Project Path="DeepSigma.FileEdit/DeepSigma.FileEdit.csproj" />
+</Solution>

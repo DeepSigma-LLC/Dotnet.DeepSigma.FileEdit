@@ -1,0 +1,7 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\DeepSigma.FileEdit\DeepSigma.FileEdit.csproj" />
+  </ItemGroup>
+
+</Project>

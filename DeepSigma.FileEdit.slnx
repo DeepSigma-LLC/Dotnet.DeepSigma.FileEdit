@@ -1,4 +1,17 @@
 <Solution>
-  <Project Path="DeepSigma.FileEdit.Test/DeepSigma.FileEdit.Test.csproj" />
-  <Project Path="DeepSigma.FileEdit/DeepSigma.FileEdit.csproj" />
+  <Folder Name="/Solution Items/">
+    <File Path="Directory.Build.props" />
+    <File Path="Directory.Packages.props" />
+    <File Path="global.json" />
+    <File Path="nuget.config" />
+    <File Path="README.md" />
+    <File Path="src/Directory.Build.props" />
+    <File Path="tests/Directory.Build.props" />
+  </Folder>
+  <Folder Name="/src/">
+    <Project Path="src/DeepSigma.FileEdit/DeepSigma.FileEdit.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/DeepSigma.FileEdit.Test/DeepSigma.FileEdit.Test.csproj" />
+  </Folder>
 </Solution>

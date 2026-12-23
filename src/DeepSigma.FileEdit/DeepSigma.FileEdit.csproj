@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <Version>0.1.0</Version>
+    <Description>Safe, predictable text file edits from .NET: create, overwrite, exact replace, line edits and unified-diff patches that preserve encoding, BOM, line endings and file mode, with per-file locking and stale-write detection.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="DeepSigma.FileEdit.Test" />
+  </ItemGroup>
+
+</Project>
